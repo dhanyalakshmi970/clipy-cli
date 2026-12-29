@@ -105,9 +105,15 @@ export class LinuxRecorder implements Recorder {
       run: this.geometryRunner(window),
     });
     const live = { recorder, window: this.scope === "screen" ? null : window.id, target, ended: false, failed: null as string | null, timer: undefined as unknown as NodeJS.Timeout };
+    let refreshing = false;
     live.timer = setInterval(() => {
       if (live.ended) return;
-      if (live.window !== null) void this.refresh(window).catch(() => {});
+      if (live.window !== null && !refreshing) {
+        refreshing = true;
+        void this.refresh(window).catch(() => {}).finally(() => {
+          refreshing = false;
+        });
+      }
       try {
         recorder.tick();
         live.ended = recorder.ended();

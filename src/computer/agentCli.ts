@@ -107,6 +107,10 @@ export function codexArgs(run: Pick<AgentRun, "model" | "server">, features: rea
 function codexFeatures(env: NodeJS.ProcessEnv): string[] {
   const codex = agentProgram("codex", env);
   const r = spawnSync(codex.command, [...codex.before, "features", "list"], { encoding: "utf8", env, timeout: 20_000, windowsHide: true });
+  if (r.error || r.status !== 0) {
+    const detail = r.error ? r.error.message : r.stderr?.trim() || `exit status ${r.status}`;
+    throw new Error(`Could not query \`codex features list\`: ${detail}`);
+  }
   const names = (r.stdout ?? "").split("\n").map((l) => l.trim().split(/\s+/u)[0]).filter(Boolean);
   if (!names.includes("shell_tool")) {
     throw new Error("This codex cannot be started without its shell, so Clipy does not start it. Update codex, or use --agent claude.");
@@ -161,6 +165,7 @@ export async function runAgent(run: AgentRun): Promise<AgentEnd> {
       let foreign: string | null = null;
       let stderr = "";
       let buffer = "";
+      const MAX_LINE_BYTES = 16 * 1024 * 1024;
       const kill = () => endAgent(child);
       const onLine = (line: string) => {
         const e = readEvent(run.agent, line);
@@ -173,9 +178,13 @@ export async function runAgent(run: AgentRun): Promise<AgentEnd> {
       child.stdout.setEncoding("utf8");
       child.stdout.on("data", (chunk: string) => {
         buffer += chunk;
+        if (buffer.length > MAX_LINE_BYTES && !buffer.includes("\n")) {
+          buffer = "";
+          return;
+        }
         const lines = buffer.split("\n");
         buffer = lines.pop() ?? "";
-        for (const l of lines) onLine(l);
+        for (const l of lines) if (l.length <= MAX_LINE_BYTES) onLine(l);
       });
       child.stderr.on("data", (d: Buffer) => (stderr = (stderr + d.toString()).slice(-4000)));
       child.stdin.on("error", () => {});
@@ -183,9 +192,10 @@ export async function runAgent(run: AgentRun): Promise<AgentEnd> {
       child.stdin.end(run.agent === "claude" ? run.task : `${AGENT_PROMPT}\n\nThe task: ${run.task}`);
       run.signal.addEventListener("abort", kill, { once: true });
       if (run.signal.aborted) kill();
-      child.on("error", (e: NodeJS.ErrnoException) =>
-        done({ ok: false, text: e.code === "ENOENT" ? `The \`${run.agent}\` command is not on PATH.` : e.message }),
-      );
+      child.on("error", (e: NodeJS.ErrnoException) => {
+        run.signal.removeEventListener("abort", kill);
+        done({ ok: false, text: e.code === "ENOENT" ? `The \`${run.agent}\` command is not on PATH.` : e.message });
+      });
       child.on("close", (code) => {
         run.signal.removeEventListener("abort", kill);
         if (buffer.trim()) onLine(buffer);

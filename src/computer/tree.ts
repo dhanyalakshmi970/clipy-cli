@@ -217,7 +217,10 @@ function dialogText(s: WindowState, row: Row | null): string | undefined {
   const inDialog =
     s.texts.some((t) => t.depth === 0 && DIALOG_ROLE.test(t.role)) ||
     (() => {
+      const visited = new Set<number>();
       for (let at = row; at; at = s.rows.find((r) => r.index === at!.parent) ?? null) {
+        if (visited.has(at.index)) break;
+        visited.add(at.index);
         if (DIALOG_ROLE.test(at.role)) return true;
         if (at.parent === null || at.parent === at.index) break;
       }

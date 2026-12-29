@@ -148,6 +148,7 @@ export function promptPlan(
 }
 
 export async function askOnScreen(req: ConfirmRequest, timeoutMs = CONFIRM_TIMEOUT_MS, signal?: AbortSignal): Promise<ConfirmAnswer> {
+  if (signal?.aborted) return "no";
   const plan = promptPlan(confirmText(req), timeoutMs);
   if (!plan) return "no_one_to_ask";
   return new Promise((done) => {
@@ -159,11 +160,13 @@ export async function askOnScreen(req: ConfirmRequest, timeoutMs = CONFIRM_TIMEO
       windowsHide: true,
     });
     const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs + 5000);
-    signal?.addEventListener("abort", () => child.kill("SIGKILL"), { once: true });
+    const onAbort = () => child.kill("SIGKILL");
+    signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout.on("data", (d: Buffer) => (out += d.toString()));
     child.on("error", () => (missing = true));
     child.on("close", (code) => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       done(missing ? "no_one_to_ask" : plan.yes(code, out) ? "yes" : "no");
     });
   });
@@ -177,7 +180,15 @@ export function makeAsker(elicit: Elicit | null): Asker {
   return async (req, signal) => {
     if (signal?.aborted) return "no";
     if (!elicit) return askOnScreen(req, CONFIRM_TIMEOUT_MS, signal);
-    const takenBack = new Promise<ConfirmAnswer>((done) => signal?.addEventListener("abort", () => done("no"), { once: true }));
-    return Promise.race([askByElicitation(elicit, req), takenBack]);
+    let onAbort: (() => void) | undefined;
+    const takenBack = new Promise<ConfirmAnswer>((done) => {
+      onAbort = () => done("no");
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([askByElicitation(elicit, req), takenBack]);
+    } finally {
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+    }
   };
 }

@@ -22,6 +22,19 @@ import { basename, join } from "node:path";
 import type { Replay } from "../qa/script.js";
 import type { ActAction, ActMode, ActTarget, ConfirmKind, RefuseKind } from "./safety.js";
 
+function redactUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    u.username = "";
+    u.password = "";
+    u.search = "";
+    u.hash = "";
+    return u.toString();
+  } catch {
+    return raw.replace(/^(https?:\/\/)[^/@\s]+@/iu, "$1").replace(/[?#].*$/u, "");
+  }
+}
+
 export type RunKind = "computer" | "browser" | "do" | "guide";
 export type RunStatus = "running" | "done" | "stopped" | "failed";
 /** What the driver said happened, as far as it could tell. */
@@ -309,7 +322,7 @@ export class Run {
       note = [...keys].length === 1 && !this.keepText ? null : secret ? null : keys;
     }
     if (!note && action.type === "open") note = oneLine(action.what, 200);
-    if (!note && action.type === "navigate") note = oneLine(action.url.replace(/[?#].*$/u, ""), 200);
+    if (!note && action.type === "navigate") note = oneLine(redactUrl(action.url), 200);
     const step: RunStep = {
       schema: 1,
       n: this.steps.length + 1,
@@ -317,7 +330,7 @@ export class Run {
       action: action.type,
       target: describeTarget(target),
       text: typed !== null && this.keepText && !secret ? typed : null,
-      ...(typed !== null && !target?.password ? { textLength: [...typed].length } : {}),
+      ...(typed !== null && !secret ? { textLength: [...typed].length } : {}),
       ok: input.ok,
       verdict: input.verdict,
       confirmed: input.confirmed ?? "not_needed",
@@ -339,11 +352,15 @@ export class Run {
     if (replay.do === "dialog" && replay.text !== undefined) return { ...replay, text: null };
     if (replay.do === "check" && replay.value !== undefined) return { ...replay, value: null };
     if (replay.do === "press" && [...(replay.key ?? "")].length === 1) return { ...replay, key: null };
-    for (const field of ["url", "what"] as const) {
-      const full = replay.do === "open" ? replay[field] : undefined;
-      if (full === undefined || !/^https?:/iu.test(full)) continue;
-      const url = full.replace(/[?#].*$/u, "");
-      return url === full ? replay : { ...replay, [field]: url, cut: true };
+    if (replay.do === "open") {
+      let next: Replay | null = null;
+      for (const field of ["url", "what"] as const) {
+        const full = replay[field];
+        if (full === undefined || !/^https?:/iu.test(full)) continue;
+        const url = redactUrl(full);
+        if (url !== full) next = { ...(next ?? replay), [field]: url, cut: true };
+      }
+      return next ?? replay;
     }
     return replay;
   }
@@ -465,12 +482,20 @@ export async function publishRun(run: Run, opts: PublishOptions = {}): Promise<P
   const video = run.video();
   if (!video) return none("There is no recording for this run.");
   const cli = opts.cliPath ?? process.argv[1];
-  const args = [cli, "proof", "--video", video, "--title", run.file.title, "--type", opts.recordingKind ?? "demo", "--json"];
+  if (!cli) return none("Clipy CLI path is unavailable.");
+  const args = [cli, "proof", `--video=${video}`, `--title=${run.file.title}`, `--type=${opts.recordingKind ?? "demo"}`, "--json"];
   const description = opts.description ?? run.file.summary;
   if (description) args.push(`--description=${oneLine(description, 1000)}`);
-  for (const note of stepsToNotes(run.steps)) args.push(`--note=${(note.tMs / 1000).toFixed(1)}: ${note.text}`);
   if (opts.wait) args.push("--wait");
-  if (opts.local) args.push("--local", "--out", opts.out ?? join(run.dir, "local"));
+  if (opts.local) args.push("--local", `--out=${opts.out ?? join(run.dir, "local")}`);
+  let argChars = args.reduce((sum, a) => sum + a.length + 3, 0);
+  const maxWinChars = 28_000;
+  for (const note of stepsToNotes(run.steps)) {
+    const flag = `--note=${(note.tMs / 1000).toFixed(1)}: ${note.text}`;
+    if (process.platform === "win32" && argChars + flag.length + 3 > maxWinChars) break;
+    args.push(flag);
+    argChars += flag.length + 3;
+  }
   const env: NodeJS.ProcessEnv = { ...(opts.env ?? process.env) };
   if (opts.apiUrl) env.CLIPY_API_URL = opts.apiUrl;
   if (opts.apiKey) env.CLIPY_API_KEY = opts.apiKey;

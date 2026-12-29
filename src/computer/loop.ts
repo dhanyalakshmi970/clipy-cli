@@ -135,7 +135,7 @@ export async function runLoop(o: LoopOptions): Promise<LoopEnd> {
         bad += 1;
         if (bad >= MAX_BAD_TURNS) return { ok: false, summary: `The model did not write commands Clipy can read. Last line: ${e.message}` };
         results.push(`Not run, and nothing after it: ${e.message}. Reply with commands only.`);
-        reply = e.line;
+        reply = e.executed ? `${e.executed}\n${e.line}` : e.line;
       } else if (e instanceof NoPictures && pictures) {
         // The model cannot see: go on with the list alone.
         pictures = false;
@@ -272,8 +272,16 @@ async function stream(response: Response, run: (c: Command) => Promise<boolean>,
       const line = text.slice(used, at < 0 ? undefined : at).trim();
       used = at < 0 ? text.length : at + 1;
       if (line && !/^```\w*$/u.test(line)) {
-        if (++count > MAX_COMMANDS) throw new GrammarError(line, `more than ${MAX_COMMANDS} commands in one go`);
-        const command = parseCommand(line);
+        if (++count > MAX_COMMANDS) throw new GrammarError(line, `more than ${MAX_COMMANDS} commands in one go`, kept.join("\n"));
+        let command: Command;
+        try {
+          command = parseCommand(line);
+        } catch (err) {
+          if (err instanceof GrammarError && kept.length > 0) {
+            throw new GrammarError(err.line, err.reason, kept.join("\n"));
+          }
+          throw err;
+        }
         kept.push(line);
         if (!(await run(command)) || endsBatch(command)) over = true;
       }
@@ -282,22 +290,25 @@ async function stream(response: Response, run: (c: Command) => Promise<boolean>,
   };
   let buffer = "";
   const decoder = new TextDecoder();
+  const handleEvent = (event: string) => {
+    if (!event.startsWith("data:")) return;
+    const data = event.slice(5).trim();
+    if (!data || data === "[DONE]") return;
+    const part = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string | null } }>; error?: { message?: string } } | null;
+    if (!part || typeof part !== "object") return;
+    if (part.error) throw new Error(part.error.message ?? "The endpoint reported an error.");
+    text += part.choices?.[0]?.delta?.content ?? "";
+  };
   try {
     for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
       buffer += decoder.decode(chunk, { stream: true });
       const events = buffer.split("\n");
       buffer = events.pop() ?? "";
-      for (const event of events) {
-        if (!event.startsWith("data:")) continue;
-        const data = event.slice(5).trim();
-        if (data === "[DONE]") continue;
-        const part = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string | null } }>; error?: { message?: string } };
-        if (part.error) throw new Error(part.error.message ?? "The endpoint reported an error.");
-        text += part.choices?.[0]?.delta?.content ?? "";
-      }
+      for (const event of events) handleEvent(event);
       await lines(false);
       if (over) break;
     }
+    if (!over && buffer.trim()) handleEvent(buffer);
     await lines(true);
   } finally {
     // The rest of the reply is not needed.

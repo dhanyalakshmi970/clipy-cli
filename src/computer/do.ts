@@ -53,47 +53,52 @@ export async function runDo(o: DoOptions): Promise<DoResult> {
   const onSignal = (signal: NodeJS.Signals) => session.stop(signal === "SIGINT" ? "you pressed Ctrl-C." : "Clipy was told to quit.", true);
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
   for (const signal of signals) process.on(signal, onSignal);
-  let end: { ok: boolean; summary: string };
-  let title: string | null = null;
   try {
-    if (o.endpoint) {
-      end = await runLoop({
-        session,
-        task: o.task,
-        endpoint: o.endpoint,
-        askPerson: !o.json && process.stdin.isTTY ? askInTerminal : null,
-        say: (t) => say(`  ${t}`),
-        preview: o.mode === "preview",
-      });
-    } else {
-      const pipe = await openPipe(session, o.version);
-      try {
-        const agent = await runAgent({
-          agent: o.agent!,
+    let end: { ok: boolean; summary: string };
+    let title: string | null = null;
+    try {
+      if (o.endpoint) {
+        end = await runLoop({
+          session,
           task: o.task,
-          model: o.model,
-          server: { command: process.execPath, args: [process.argv[1], "computer", "mcp", "--connect", pipe.path] },
-          signal: session.signal,
+          endpoint: o.endpoint,
+          askPerson: !o.json && process.stdin.isTTY ? askInTerminal : null,
+          say: (t) => say(`  ${t}`),
+          preview: o.mode === "preview",
         });
-        const said = pipe.finished();
-        title = said?.title ?? null;
-        end = said ? { ok: said.ok && agent.ok, summary: agent.ok ? said.summary : agent.text } : { ok: agent.ok, summary: agent.text };
-      } finally {
-        pipe.close();
+      } else {
+        const cli = process.argv[1];
+        if (!cli) throw new Error("Clipy CLI path is unavailable.");
+        const pipe = await openPipe(session, o.version);
+        try {
+          const agent = await runAgent({
+            agent: o.agent!,
+            task: o.task,
+            model: o.model,
+            server: { command: process.execPath, args: [cli, "computer", "mcp", "--connect", pipe.path] },
+            signal: session.signal,
+          });
+          const said = pipe.finished();
+          title = said?.title ?? null;
+          end = said ? { ok: said.ok && agent.ok, summary: agent.ok ? said.summary : agent.text } : { ok: agent.ok, summary: agent.text };
+        } finally {
+          pipe.close();
+        }
       }
+    } catch (e) {
+      end = { ok: false, summary: e instanceof Error ? e.message : String(e) };
     }
-  } catch (e) {
-    end = { ok: false, summary: e instanceof Error ? e.message : String(e) };
+    // What the agent said last is not how a stopped run ended.
+    if (session.stoppedByPerson) end = { ok: false, summary: `Stopped: ${session.stopped}` };
+    if (title && !o.title) session.run.setTitle(title);
+    const ok = end.ok && !session.stopped;
+    const { published: app } = await session.finish(session.stopped ? "stopped" : ok ? "done" : "failed", end.summary);
+    await close();
+    const published = await publishSession(session, app, o);
+    return { ok, status: session.run.file.status, summary: end.summary, session, published };
+  } finally {
+    for (const signal of signals) process.off(signal, onSignal);
   }
-  // What the agent said last is not how a stopped run ended.
-  if (session.stoppedByPerson) end = { ok: false, summary: `Stopped: ${session.stopped}` };
-  if (title && !o.title) session.run.setTitle(title);
-  const ok = end.ok && !session.stopped;
-  const { published: app } = await session.finish(session.stopped ? "stopped" : ok ? "done" : "failed", end.summary);
-  await close();
-  const published = await publishSession(session, app, o);
-  for (const signal of signals) process.off(signal, onSignal);
-  return { ok, status: session.run.file.status, summary: end.summary, session, published };
 }
 
 function askInTerminal(question: string): Promise<string | null> {

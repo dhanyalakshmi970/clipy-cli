@@ -35,6 +35,7 @@ export class GrammarError extends Error {
   constructor(
     readonly line: string,
     readonly reason: string,
+    readonly executed?: string,
   ) {
     super(`"${line.slice(0, 120)}": ${reason}`);
   }

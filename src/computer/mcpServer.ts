@@ -122,9 +122,12 @@ export interface ServerOptions {
   onFinish?: (summary: string, success: boolean, title: string | null) => void;
 }
 
+const MAX_JSON_RPC_LINE = 16 * 1024 * 1024;
+
 /** Reads one JSON-RPC message per line. */
 export function readLines(input: Readable, onMessage: (m: Json) => void, onEnd: () => void): void {
   let buffer = "";
+  let dropping = false;
   let ended = false;
   const end = () => {
     if (!ended) onEnd();
@@ -132,11 +135,23 @@ export function readLines(input: Readable, onMessage: (m: Json) => void, onEnd: 
   };
   input.setEncoding("utf8");
   input.on("data", (chunk: string) => {
-    buffer += chunk;
+    if (dropping) {
+      const nl = chunk.indexOf("\n");
+      if (nl < 0) return;
+      buffer = chunk.slice(nl + 1);
+      dropping = false;
+    } else {
+      buffer += chunk;
+    }
+    if (buffer.length > MAX_JSON_RPC_LINE && !buffer.includes("\n")) {
+      buffer = "";
+      dropping = true;
+      return;
+    }
     for (let i = buffer.indexOf("\n"); i >= 0; i = buffer.indexOf("\n")) {
       const line = buffer.slice(0, i).trim();
       buffer = buffer.slice(i + 1);
-      if (!line) continue;
+      if (!line || line.length > MAX_JSON_RPC_LINE) continue;
       let message: unknown;
       try {
         message = JSON.parse(line);
@@ -154,6 +169,7 @@ export function readLines(input: Readable, onMessage: (m: Json) => void, onEnd: 
 /** Runs until the client goes away. Resolves when everything is put away. */
 export function serveComputer(opts: ServerOptions): Promise<void> {
   let session: Promise<ComputerSession> | null = null;
+  let publishing: Promise<unknown> | null = null;
   let elicit: Elicit | null = null;
   let clientName: string | null = null;
   let nextId = 1;
@@ -235,7 +251,14 @@ export function serveComputer(opts: ServerOptions): Promise<void> {
     if (args.title) s.run.setTitle(String(args.title));
     const { published } = await s.finish(success ? "done" : "failed", String(args.summary));
     session = null;
-    const result = await opts.publish(s, published);
+    const p = opts.publish(s, published);
+    publishing = p;
+    let result: PublishResult;
+    try {
+      result = await p;
+    } finally {
+      if (publishing === p) publishing = null;
+    }
     const summary = finishText(s, result);
     const data: Json = {
       status: s.run.file.status,
@@ -310,6 +333,7 @@ export function serveComputer(opts: ServerOptions): Promise<void> {
             s.abandon("the agent went away.");
             await s.finish("stopped").catch(() => {});
           }
+          await publishing?.catch(() => {});
           resolve();
         })();
       },
@@ -344,9 +368,9 @@ function toRequest(name: string, a: Json): ActRequest {
 
 /** The part of JSON Schema the tools above use. */
 function checkArgs(schema: { properties: Json; required: string[] }, args: Json): string | null {
-  for (const key of schema.required) if (args[key] === undefined) return `${key} is missing.`;
+  for (const key of schema.required) if (args[key] === undefined || args[key] === null) return `${key} is missing.`;
   for (const [key, value] of Object.entries(args)) {
-    const p = schema.properties[key] as { type: string; enum?: unknown[] } | undefined;
+    const p = Object.hasOwn(schema.properties, key) ? (schema.properties[key] as { type: string; enum?: unknown[] }) : undefined;
     if (!p) return `There is no argument called ${key}.`;
     if (value === undefined || value === null) {
       delete args[key];

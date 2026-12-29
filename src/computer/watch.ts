@@ -64,11 +64,11 @@ function plan(platform: string, env: NodeJS.ProcessEnv): { command: string; args
   if (platform === "darwin") return { command: "/usr/bin/osascript", args: ["-l", "JavaScript", "-e", MAC_SCRIPT] };
   if (platform === "win32") {
     return {
-      command: join(env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+      command: join(env.SystemRoot || env.SYSTEMROOT || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
       args: ["-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", Buffer.from(WINDOWS_SCRIPT, "utf16le").toString("base64")],
     };
   }
-  if (!env.DISPLAY || !existsSync("/usr/bin/xinput")) return null;
+  if (!env.DISPLAY || env.WAYLAND_DISPLAY || !existsSync("/usr/bin/xinput")) return null;
   return { command: "/usr/bin/xinput", args: ["test-xi2", "--root"] };
 }
 

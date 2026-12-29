@@ -124,7 +124,12 @@ export class DriverClient implements Driver {
   }
 
   private send(message: object): void {
-    this.child.stdin?.write(`${JSON.stringify(message)}\n`);
+    const stdin = this.child.stdin;
+    if (!stdin || stdin.destroyed || !stdin.writable) {
+      this.fail("the driver closed its input stream");
+      return;
+    }
+    stdin.write(`${JSON.stringify(message)}\n`);
   }
 
   private request(method: string, params: object, timeoutMs: number): Promise<Reply> {
@@ -145,10 +150,17 @@ export class DriverClient implements Driver {
   }
 
   private read(chunk: string): void {
+    const MAX_BUFFER = 32 * 1024 * 1024;
     this.buffer += chunk;
+    if (this.buffer.length > MAX_BUFFER && !this.buffer.includes("\n")) {
+      this.buffer = "";
+      this.fail("the driver sent an oversized message");
+      return;
+    }
     for (let i = this.buffer.indexOf("\n"); i >= 0; i = this.buffer.indexOf("\n")) {
       const line = this.buffer.slice(0, i);
       this.buffer = this.buffer.slice(i + 1);
+      if (line.length > MAX_BUFFER) continue;
       let message: Reply & { id?: number; method?: string };
       try {
         message = JSON.parse(line) as Reply & { id?: number; method?: string };
@@ -219,7 +231,7 @@ async function ensureDaemon(
   const until = Date.now() + 5 * 60_000;
   while (Date.now() < until) {
     if (await socketAnswers(daemon.socket)) return;
-    if (child.exitCode !== null && child.exitCode !== 0) break;
+    if (child.exitCode !== null) break;
     await new Promise((r) => setTimeout(r, 400));
   }
   throw new DriverError(`Cua Driver is not ready. ${MAC_PERMISSION_TEXT}`);
@@ -243,9 +255,20 @@ export async function stopDaemon(path: string, env: NodeJS.ProcessEnv = process.
   const launch = driverLaunch(path, env, platform);
   if (!launch.daemon || !(await socketAnswers(launch.daemon.socket))) return false;
   await new Promise<void>((done) => {
+    let settled = false;
     const child = spawn(path, ["stop", "--socket", launch.daemon!.socket], { env: driverEnv(env), stdio: "ignore" });
-    child.on("error", () => done());
-    child.on("exit", () => done());
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      done();
+    };
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish();
+    }, 5000);
+    child.on("error", finish);
+    child.on("exit", finish);
   });
   return true;
 }

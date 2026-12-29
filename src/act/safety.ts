@@ -263,7 +263,7 @@ function wordKind(text: string | undefined): WordKind | null {
 
 /** Buttons that back out of a dialog, whatever the dialog says. */
 const BACKS_OUT =
-  /^(?:cancel|no|not now|keep\b.*|close|back|go back|dismiss|never mind|later|don'?t (?!save).*|cancelar|cerrar|annuler|fermer|non|abbrechen|schließen|nein|fechar|não|annulla|отмена|отменить|закрыть|нет|إلغاء|الغاء|إغلاق|لا|रद्द करें|रद्द|बंद करें|नहीं|取消|关闭|關閉|否|キャンセル|閉じる|いいえ|취소|닫기|아니요|아니오)$/u;
+  /^(?:cancel|no|not now|keep\b(?!.*\b(?:off|disabled?|unprotected|paused|stopped|inactive|ignored|turned off)\b).*|close|back|go back|dismiss|never mind|later|don'?t (?!save).*|cancelar|cerrar|annuler|fermer|non|abbrechen|schließen|nein|fechar|não|annulla|отмена|отменить|закрыть|нет|إلغاء|الغاء|إغلاق|لا|रद्द करें|रद्द|बंद करें|नहीं|取消|关闭|關閉|否|キャンセル|閉じる|いいえ|취소|닫기|아니요|아니오)$/u;
 
 const COOKIE_BANNER = /^(?:accept|allow|agree to) (?:all )?(?:optional )?cookies$/u;
 
@@ -367,7 +367,7 @@ export function parseKeys(keys: string): { mods: string[]; key: string } | null 
   if (!raw) return null;
   const parts = raw === "+" ? ["+"] : raw.endsWith("++") ? [...raw.slice(0, -2).split("+"), "+"] : raw.split("+");
   const names = parts.map((p) => {
-    const bare = p.trim().replace(/^l?(?:left|right)?(ctrl|control|shift|alt)$/u, "$1");
+    const bare = p.trim().replace(/^(?:[lr]|left|right)?(ctrl|control|shift|alt|cmd|command|meta|win|windows|super)$/u, "$1");
     const compact = bare.length > 1 ? bare.replace(/[\s_-]+/gu, "") : bare;
     return KEY_ALIASES[compact] ?? compact;
   });
@@ -585,7 +585,11 @@ function classifyKey(keys: string, t: ActTarget | null): Classification {
   if (t && isPassword(t) && among(CUT_CHORDS)) return refuse("password", PASSWORD_KEYS);
   if (among(DELETE_CHORDS) && !(inText && spelled.some((c) => /^cmd\+(?:backspace|delete)$/u.test(c)))) return confirm("delete");
   if (among(RUN_CHORDS)) return confirm("run");
-  if (t && isPassword(t) && !PASSWORD_SAFE.test(key) && !spelled.some((c) => c === "ctrl+a" || c === "cmd+a")) {
+  const passwordSafe =
+    PASSWORD_SAFE.test(key) &&
+    (mods.length === 0 ||
+      (mods.length === 1 && mods[0] === "shift" && /^(?:up|down|left|right|home|end|pageup|pagedown|tab|shift)$/u.test(key)));
+  if (t && isPassword(t) && !passwordSafe && !spelled.some((c) => c === "ctrl+a" || c === "cmd+a")) {
     return refuse("password", PASSWORD_KEYS);
   }
   if (t && isTerminal(t)) return TERMINAL_SAFE.has(key) && !mods.includes("ctrl") ? NONE : confirm("run");
@@ -624,7 +628,7 @@ function classifyType(text: string, t: ActTarget | null): Classification {
   if (!TEXT_ROLES.has(normRole(t.role))) return confirm("unknown_target");
   if (looksLikeSecret(text) || allNames(t).some((n) => wordKind(n) === "credentials")) return confirm("credentials");
   if (t.app && VAULT_APPS.test(t.app)) return confirm("credentials");
-  if (/^\s*(?:javascript|vbscript|data|file):/iu.test(text) && allNames(t).some((n) => SEARCH_FIELD.test(normalize(n)))) {
+  if (/^\s*(?:javascript|vbscript|data|file):/iu.test(stripControlChars(text)) && allNames(t).some((n) => SEARCH_FIELD.test(normalize(n)))) {
     return confirm("run", "This address can run code or open files.");
   }
   // A line break presses Return in the middle of the text.
@@ -635,8 +639,13 @@ function classifyType(text: string, t: ActTarget | null): Classification {
 const EXECUTABLE = /\.(?:exe|bat|cmd|com|ps1|vbs|js|jse|wsf|scr|msc|sh|bash|zsh|command|tool|workflow|scpt|applescript|run|bin|jar|py|rb|pl|desktop|appimage|reg|lnk|url|webloc)$/iu;
 const INSTALLER = /\.(?:msi|msix|msixbundle|appx|appxbundle|dmg|pkg|mpkg|deb|rpm|flatpak|flatpakref|snap|crx|xpi|vsix|apk|mobileconfig)$/iu;
 
+function stripControlChars(s: string): string {
+  return s.replace(/[\x00-\x1f\x7f]/gu, "");
+}
+
 function classifyAddress(what: string): Classification {
-  const s = what.trim();
+  const s = stripControlChars(what.trim());
+  if (/^(?:\\\\|\/\/)[^\\/]/u.test(s)) return confirm("run", "A network path can send credentials or open remote files.");
   const scheme = /^([a-z][a-z0-9+.-]*):/iu.exec(s)?.[1]?.toLowerCase();
   const isDrive = /^[a-z]:[\\/]/iu.test(s);
   if (scheme && !isDrive) {
@@ -646,9 +655,33 @@ function classifyAddress(what: string): Classification {
     }
     return confirm("run", `A ${scheme}: link hands control to another app.`);
   }
-  if (INSTALLER.test(s)) return confirm("install");
-  if (EXECUTABLE.test(s)) return confirm("run");
-  if (/[;|&`$<>\n]/u.test(s) || /^-/u.test(s)) return confirm("run");
+  const pathBody = (isDrive ? s.slice(2) : s).replace(/:[^\\/]*$/u, "").replace(/[. ]+$/u, "");
+  if (INSTALLER.test(pathBody)) return confirm("install");
+  if (EXECUTABLE.test(pathBody)) return confirm("run");
+  if (TERMINAL_APPS.test(s)) return confirm("run");
+  if (SYSTEM_APPS.test(s)) return confirm("system");
+  if (VAULT_APPS.test(s)) return confirm("credentials");
+  if (/[;|&`$<>\n]/u.test(what.trim()) || /^-/u.test(s)) return confirm("run");
+  return NONE;
+}
+
+/** Classifies an already-resolved installed app by its display name and launch path. */
+export function classifyInstalledApp(name: string, launchPath?: string): Classification {
+  for (const candidate of [name, launchPath].filter((v): v is string => Boolean(v && v.trim()))) {
+    const s = stripControlChars(candidate.trim());
+    if (TERMINAL_APPS.test(s)) return confirm("run");
+    if (SYSTEM_APPS.test(s)) return confirm("system");
+    if (VAULT_APPS.test(s)) return confirm("credentials");
+    if (INSTALLER.test(s)) return confirm("install");
+  }
+  if (launchPath) {
+    const s = stripControlChars(launchPath.trim());
+    const file = s.split(/[\\/]/u).pop() ?? s;
+    if (SYSTEM_APPS.test(file) || TERMINAL_APPS.test(file) || VAULT_APPS.test(file)) {
+      return classifyAddress(file);
+    }
+    if (!/\.(?:exe|app)$/iu.test(s) && EXECUTABLE.test(s)) return confirm("run");
+  }
   return NONE;
 }
 
@@ -693,10 +726,12 @@ export function classify(action: ActAction, target?: ActTarget | null): Classifi
     }
     case "open":
       return classifyAddress(action.what);
-    case "navigate":
-      return /^(?:https?:|about:blank$)/iu.test(action.url.trim()) || !/^[a-z][a-z0-9+.-]*:/iu.test(action.url.trim())
+    case "navigate": {
+      const cleanUrl = stripControlChars(action.url).trim();
+      return /^(?:https?:|about:blank$)/iu.test(cleanUrl) || !/^[a-z][a-z0-9+.-]*:/iu.test(cleanUrl)
         ? NONE
         : classifyAddress(action.url);
+    }
     case "upload":
       return confirm("send", "This sends a file from this computer.");
     case "download":

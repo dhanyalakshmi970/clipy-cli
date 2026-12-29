@@ -279,7 +279,15 @@ export async function cmdDo(ctx: CommandContext, rest: string[], values: Values)
     if (wanted) ctx.usage("--agent runs an agent CLI and --base-url talks to a model directly: pick one");
     if (!model) return ctx.usage("--base-url needs --model <id>");
     const baseUrl = base ?? OPENAI;
-    if (!/^https?:\/\/[^/@\s]+/iu.test(baseUrl)) ctx.usage("--base-url must be an http or https address without a password in it");
+    let parsedBase: URL;
+    try {
+      parsedBase = new URL(baseUrl);
+    } catch {
+      ctx.usage("--base-url must be an http or https address without a password in it");
+    }
+    if ((parsedBase!.protocol !== "http:" && parsedBase!.protocol !== "https:") || parsedBase!.username || parsedBase!.password) {
+      ctx.usage("--base-url must be an http or https address without a password in it");
+    }
     // Never a key for one service to another: OPENAI_API_KEY is only assumed for OpenAI itself.
     const name = keyName ?? (baseUrl.startsWith(OPENAI) ? "OPENAI_API_KEY" : null);
     const apiKey = name ? (process.env[name] ?? null) : null;

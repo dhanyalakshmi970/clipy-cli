@@ -162,6 +162,7 @@ export function readTarGz(archive: Buffer): ArchiveEntry[] {
 }
 
 export function readZip(archive: Buffer): ArchiveEntry[] {
+  if (archive.length < 22) throw new Error("the archive is damaged");
   let end = archive.length - 22;
   while (end >= 0 && archive.readUInt32LE(end) !== 0x06054b50) end -= 1;
   if (end < 0) throw new Error("the archive is damaged");
@@ -169,19 +170,24 @@ export function readZip(archive: Buffer): ArchiveEntry[] {
   let at = archive.readUInt32LE(end + 16);
   const entries: ArchiveEntry[] = [];
   for (let i = 0; i < count; i++) {
-    if (archive.readUInt32LE(at) !== 0x02014b50) throw new Error("the archive is damaged");
+    if (at + 46 > archive.length || archive.readUInt32LE(at) !== 0x02014b50) throw new Error("the archive is damaged");
     const method = archive.readUInt16LE(at + 10);
     const packed = archive.readUInt32LE(at + 20);
     const size = archive.readUInt32LE(at + 24);
     const nameLength = archive.readUInt16LE(at + 28);
+    const extraLength = archive.readUInt16LE(at + 30);
+    const commentLength = archive.readUInt16LE(at + 32);
     const local = archive.readUInt32LE(at + 42);
     const unixMode = archive.readUInt32LE(at + 38) >>> 16;
+    if (at + 46 + nameLength + extraLength + commentLength > archive.length) throw new Error("the archive is damaged");
     const raw = archive.subarray(at + 46, at + 46 + nameLength).toString("utf8");
-    at += 46 + nameLength + archive.readUInt16LE(at + 30) + archive.readUInt16LE(at + 32);
+    at += 46 + nameLength + extraLength + commentLength;
     const path = safeEntryPath(raw);
     if (/[\\/]$/u.test(raw)) continue;
     if ((unixMode & 0o170000) === 0o120000) throw new Error(`the archive holds a link: ${path}`);
+    if (local + 30 > archive.length || archive.readUInt32LE(local) !== 0x04034b50) throw new Error("the archive is damaged");
     const start = local + 30 + archive.readUInt16LE(local + 26) + archive.readUInt16LE(local + 28);
+    if (start > archive.length || start + packed > archive.length) throw new Error("the archive is damaged");
     const body = archive.subarray(start, start + packed);
     if (method !== 0 && method !== 8) throw new Error(`the archive uses an unknown compression for ${path}`);
     const data = method === 8 ? inflateRawSync(body, { maxOutputLength: 512 * 1024 * 1024 }) : body;

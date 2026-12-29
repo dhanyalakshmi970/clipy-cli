@@ -9,13 +9,14 @@
  * runs, so an agent cannot reach the window that asks.
  */
 
-import { closeSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Asker } from "../act/confirm.js";
 import { isKey } from "../act/grammar.js";
 import { describeTarget, oneLine, type Run, type RunStatus, type RunStep, type StepConfirmed, type StepInput, type StepTiming, type StepVerdict } from "../act/run.js";
 import {
   classify,
+  classifyInstalledApp,
   DEFAULT_LIMITS,
   enforceMode,
   parseKeys,
@@ -557,13 +558,13 @@ export class ComputerSession {
         throw new Halt("The window changed size since you looked. Nothing was done. Look again.");
       }
       const points = req.do === "drag" ? [req.from, req.to] : [{ x: spot.x!, y: spot.y! }];
-      if (points.some((p) => p.x < 0 || p.y < 0 || p.x >= state.width || p.y >= state.height)) {
+      if (points.some((p) => !Number.isFinite(p.x) || !Number.isFinite(p.y) || p.x < 0 || p.y < 0 || p.x >= state.width || p.y >= state.height)) {
         throw new Halt(`That point is outside the window, which is ${state.width}x${state.height}.`);
       }
       const row = rowAt(state, points[0].x, points[0].y);
       // What the agent saw there has to be what is there.
       const then = rowAt(seen, points[0].x, points[0].y);
-      if (then && row && (then.role !== row.role || then.label !== row.label)) {
+      if (Boolean(then) !== Boolean(row) || (then && row && (then.role !== row.role || then.label !== row.label))) {
         throw new Halt("Something else is at that point now. Nothing was done. Look again.");
       }
       return { state, row, to: points[1] ? rowAt(state, points[1].x, points[1].y) : null, field: row };
@@ -664,7 +665,7 @@ export class ComputerSession {
   }
 
   private async open(what: string, action: ActAction, timing: StepTiming): Promise<ActOutcome> {
-    const verdict = classify(action, null);
+    let verdict = classify(action, null);
     if (verdict.risk === "refuse") return this.refused(action, null, verdict, "not_needed", timing);
     // Only a web address or an app that is installed. The driver would run any
     // other string as a command.
@@ -687,6 +688,11 @@ export class ComputerSession {
       args = app.args;
       places = app.places;
       label = app.name;
+      if (verdict.risk === "none") {
+        const resolved = classifyInstalledApp(app.name, app.launchPath);
+        if (resolved.risk !== "none") verdict = resolved;
+      }
+      if (verdict.risk === "refuse") return this.refused(action, null, verdict, "not_needed", timing);
     }
     let confirmed: StepConfirmed = "not_needed";
     if (verdict.risk === "confirm") {
@@ -738,7 +744,7 @@ export class ComputerSession {
     return { isError: true, text: "The Mac could not open it.", data: {}, image: null };
   }
 
-  private async findApp(name: string): Promise<{ name: string; args: Record<string, unknown>; places: string[] }> {
+  private async findApp(name: string): Promise<{ name: string; launchPath: string; args: Record<string, unknown>; places: string[] }> {
     const result = await this.o.driver.call("list_apps", {});
     const apps = (Array.isArray(result.data.apps) ? (result.data.apps as Array<Record<string, unknown>>) : [])
       .map((a) => ({
@@ -756,7 +762,7 @@ export class ComputerSession {
     // Both come from the system's own list of apps, never from the agent.
     const byId = app.bundleId && (process.platform === "darwin" || !app.launchPath);
     const places = found.map((a) => a.launchPath).filter((p) => p.startsWith("/"));
-    return { name: app.name, args: byId ? { bundle_id: app.bundleId } : { launch_path: app.launchPath }, places };
+    return { name: app.name, launchPath: app.launchPath, args: byId ? { bundle_id: app.bundleId } : { launch_path: app.launchPath }, places };
   }
 
   private refused(action: ActAction, target: ActTarget | null, verdict: Classification, confirmed: StepConfirmed, timing: StepTiming): ActOutcome {
@@ -941,19 +947,28 @@ export class ComputerSession {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const fd = openSync(path, "wx", 0o600);
-        writeFileSync(fd, String(process.pid));
-        closeSync(fd);
+        try {
+          writeFileSync(fd, String(process.pid));
+        } finally {
+          closeSync(fd);
+        }
         this.lock = path;
         return;
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-        let pid = NaN;
+        let raw = "";
+        let recentEmpty = false;
         try {
-          pid = Number(readFileSync(path, "utf8"));
+          raw = readFileSync(path, "utf8");
+          if (raw.trim() === "") {
+            const ageMs = Date.now() - statSync(path).mtimeMs;
+            if (ageMs >= 0 && ageMs < 2000) recentEmpty = true;
+          }
         } catch {
           // Released just now.
         }
-        if (alive(pid)) throw new Halt("Another agent is using the computer through Clipy right now. Try again when it has finished.");
+        const pid = Number(raw);
+        if (recentEmpty || alive(pid)) throw new Halt("Another agent is using the computer through Clipy right now. Try again when it has finished.");
         rmSync(path, { force: true });
       }
     }
